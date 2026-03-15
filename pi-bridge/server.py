@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """
-CableScope Pi Bridge — WebSocket Server
-Handles test commands from the CableScope PWA and interfaces with hardware.
-Includes a simulation mode for development/demo when no hardware is present.
+CableScope Pi Bridge — WebSocket Server v2.0
+=============================================
+
+Routes test commands from the CableScope PWA to the hardware abstraction layer.
+Falls back to simulation mode automatically when hardware is not present.
+
+Usage:
+  python server.py                  # Auto-detect mode
+  python server.py --port 8080      # Custom port
+  python server.py --simulate       # Force simulation mode
 """
 
 import asyncio
@@ -11,53 +18,67 @@ import time
 import random
 import subprocess
 import platform
-from datetime import datetime
+import argparse
+import logging
+import signal
+import sys
+
+# Add parent dir to path so hardware package is importable
+sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+
+from hardware import HAL, HardwareMode, CableTester, PoEDetector
 
 try:
     import websockets
-    HAS_WEBSOCKETS = True
 except ImportError:
-    HAS_WEBSOCKETS = False
     print("ERROR: 'websockets' package required. Install with: pip install websockets")
+    sys.exit(1)
 
-# Try importing hardware libraries (only available on Raspberry Pi)
-try:
-    import RPi.GPIO as GPIO
-    HAS_GPIO = True
-except ImportError:
-    HAS_GPIO = False
+# ─── Logging ──────────────────────────────────────────────────────────────────
 
-SIMULATION_MODE = not HAS_GPIO
-PORT = 8765
-DEVICE_INFO = {
-    "name": "CableScope Pi Bridge",
-    "firmware": "1.0.0",
-    "hardware": platform.machine(),
-    "simulation": SIMULATION_MODE,
-    "capabilities": ["cable", "network", "fiber", "poe"],
-    "uptime": None,
-}
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("cablescope.server")
 
+# ─── Server State ─────────────────────────────────────────────────────────────
+
+VERSION = "2.0.0"
 START_TIME = time.time()
+hal = None           # Initialized in main()
+cable_tester = None
+poe_detector = None
+connected_clients = set()
+
+
+def get_device_info():
+    return {
+        "name": "CableScope Pi Bridge",
+        "firmware": VERSION,
+        "hardware": platform.machine(),
+        "platform": platform.system(),
+        "simulation": hal.mode == HardwareMode.SIMULATION,
+        "capabilities": ["cable", "network", "fiber", "poe"],
+        "uptime": format_uptime(time.time() - START_TIME),
+        "clients": len(connected_clients),
+    }
+
 
 # ─── Command Handlers ────────────────────────────────────────────────────────
 
 async def handle_device_info(params):
-    DEVICE_INFO["uptime"] = format_uptime(time.time() - START_TIME)
-    return DEVICE_INFO
+    return get_device_info()
 
 
 async def handle_cable_test(params):
-    """Continuity, wire map, TDR length measurement."""
+    """Continuity, wire map, TDR length measurement — via hardware or simulation."""
     cable_type = params.get("type", "cat6")
-
-    if SIMULATION_MODE:
-        await asyncio.sleep(2)
-        return simulate_cable_test(cable_type)
-
-    # Real hardware: switch relay matrix, measure resistance on each pair
-    # This is a placeholder for actual GPIO/ADC measurement code
-    return simulate_cable_test(cable_type)
+    logger.info(f"Cable test requested: type={cable_type}")
+    result = await cable_tester.run_full_test(cable_type)
+    logger.info(f"Cable test complete: verdict={result['verdict']}")
+    return result
 
 
 async def handle_network_test(params):
@@ -66,10 +87,12 @@ async def handle_network_test(params):
     ping_count = params.get("pingCount", 50)
     iperf_duration = params.get("iperfDuration", 10)
 
-    if SIMULATION_MODE:
-        await asyncio.sleep(3)
+    if hal.mode == HardwareMode.SIMULATION:
+        logger.info("Network test (simulation mode)")
+        await asyncio.sleep(2.5)
         return simulate_network_test()
 
+    logger.info(f"Network test: host={host}, pings={ping_count}, iperf={iperf_duration}s")
     results = {}
 
     # --- Ping test ---
@@ -82,6 +105,7 @@ async def handle_network_test(params):
         output = stdout.decode()
         results.update(parse_ping_output(output))
     except Exception as e:
+        logger.error(f"Ping failed: {e}")
         results["pingError"] = str(e)
 
     # --- iperf3 test ---
@@ -94,8 +118,18 @@ async def handle_network_test(params):
         iperf_data = json.loads(stdout.decode())
         bps = iperf_data.get("end", {}).get("sum_received", {}).get("bits_per_second", 0)
         results["download"] = round(bps / 1_000_000, 0)
-        results["upload"] = round(bps / 1_000_000 * 0.6, 0)  # Simplified
-    except Exception:
+
+        # Run upload test
+        cmd_up = ["iperf3", "-c", host, "-t", str(iperf_duration), "-R", "-J"]
+        proc_up = await asyncio.create_subprocess_exec(
+            *cmd_up, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        stdout_up, _ = await proc_up.communicate()
+        iperf_up = json.loads(stdout_up.decode())
+        bps_up = iperf_up.get("end", {}).get("sum_received", {}).get("bits_per_second", 0)
+        results["upload"] = round(bps_up / 1_000_000, 0)
+    except Exception as e:
+        logger.error(f"iperf3 failed: {e}")
         results["download"] = 0
         results["upload"] = 0
 
@@ -129,7 +163,7 @@ async def handle_network_test(params):
 
 async def handle_fiber_test(params):
     """Optical power measurement and loss budget calculation."""
-    if SIMULATION_MODE:
+    if hal.mode == HardwareMode.SIMULATION:
         await asyncio.sleep(1.5)
 
     wl = params.get("wl", "1310")
@@ -138,9 +172,10 @@ async def handle_fiber_test(params):
     length = params.get("length", 100)
     fiber_type = params.get("fiberType", "sm")
 
+    # TIA-568 attenuation coefficients (dB/km)
     attenuation = {"mm": {"850": 3.5, "1310": 1.5}, "sm": {"1310": 0.5, "1550": 0.4}}
-    conn_loss = 0.75
-    splice_loss = 0.3
+    conn_loss = 0.75   # dB per connector (TIA max)
+    splice_loss = 0.3  # dB per fusion splice
 
     coeff = attenuation.get(fiber_type, {}).get(wl, 1.0)
     cable_loss = round(coeff * length / 1000, 2)
@@ -148,6 +183,7 @@ async def handle_fiber_test(params):
     total_splice = round(splices * splice_loss, 2)
     max_allowable = round(cable_loss + total_conn + total_splice, 2)
 
+    # In simulation: generate a measured loss
     measured = round(max_allowable * (0.5 + random.random() * 0.7), 2)
     margin = round(max_allowable - measured, 2)
     rx_power = round(-10 - random.random() * 15, 1)
@@ -167,38 +203,39 @@ async def handle_fiber_test(params):
 
 
 async def handle_poe_test(params):
-    """PoE detection and voltage measurement."""
-    if SIMULATION_MODE:
-        await asyncio.sleep(2)
-        return simulate_poe_test()
-    return simulate_poe_test()
+    """PoE detection — via hardware or simulation."""
+    logger.info("PoE test requested")
+    result = await poe_detector.run_test()
+    logger.info(f"PoE test complete: detected={result.get('detected')}")
+    return result
+
+
+async def handle_self_test(params):
+    """Run a hardware self-test to verify all subsystems."""
+    results = {
+        "mode": hal.mode,
+        "gpio": hal.gpio is not None,
+        "spi": hal.spi is not None,
+        "adc_calibration": hal.calibration_factor,
+        "subsystems": {
+            "cable_tester": cable_tester is not None,
+            "poe_detector": poe_detector is not None,
+        },
+    }
+
+    if hal.mode == HardwareMode.REAL:
+        # Test ADC by reading reference channel
+        ref_voltage = hal.read_adc_voltage(7)
+        results["adc_ref_voltage"] = ref_voltage
+        results["adc_ok"] = 0.5 < ref_voltage < 2.5
+
+        # Test PoE detect pin
+        results["poe_pin"] = hal.detect_poe_present()
+
+    return results
 
 
 # ─── Simulation Helpers ──────────────────────────────────────────────────────
-
-def simulate_cable_test(cable_type):
-    length = random.randint(50, 250)
-    should_pass = random.random() > 0.25
-    pairs = []
-    for pair_num in range(1, 5):
-        pins = {1: [4, 5], 2: [1, 2], 3: [3, 6], 4: [7, 8]}[pair_num]
-        ok = should_pass or random.random() > 0.4
-        faults = ["open", "short", "miswire", "split pair"]
-        pairs.append({
-            "pair": pair_num, "pins": pins,
-            "status": "ok" if ok else "fault",
-            "fault": "" if ok else random.choice(faults),
-            "resistance": round(2 + random.random() * 6, 1) if ok else "∞",
-            "length": length + random.randint(-1, 1) if ok else 0,
-        })
-    return {
-        "verdict": "pass" if all(p["status"] == "ok" for p in pairs) else "fail",
-        "cableGrade": cable_type.upper(),
-        "length": length,
-        "impedance": round(95 + random.random() * 10),
-        "pairs": pairs,
-    }
-
 
 def simulate_network_test():
     loss = round(random.random() * 5, 1) if random.random() > 0.8 else 0
@@ -221,41 +258,7 @@ def simulate_network_test():
     }
 
 
-def simulate_poe_test():
-    standards = [
-        {"name": "802.3af", "type": "Type 1", "maxW": 15.4, "classW": 12.95},
-        {"name": "802.3at", "type": "Type 2 (PoE+)", "maxW": 30, "classW": 25.5},
-        {"name": "802.3bt", "type": "Type 3 (PoE++)", "maxW": 60, "classW": 51},
-        {"name": "802.3bt", "type": "Type 4 (PoE++)", "maxW": 90, "classW": 71.3},
-    ]
-    if random.random() > 0.85:
-        return {
-            "verdict": "fail", "detected": False, "standard": "None", "type": "N/A",
-            "voltage": 0, "wattage": 0,
-            "pairs": [{"pair": p, "voltage": 0} for p in ["1-2", "3-6", "4-5", "7-8"]],
-            "pse": {"manufacturer": "N/A", "model": "N/A"},
-        }
-    std = random.choice(standards)
-    voltage = round(48 + random.random() * 5, 1)
-    return {
-        "verdict": "pass", "detected": True,
-        "standard": std["name"], "type": std["type"],
-        "voltage": voltage, "wattage": std["classW"],
-        "pairs": [
-            {"pair": "1-2", "voltage": round(voltage + random.random() * 0.5 - 0.25, 1)},
-            {"pair": "3-6", "voltage": round(voltage + random.random() * 0.5 - 0.25, 1)},
-            {"pair": "4-5", "voltage": round(voltage + random.random() * 0.5 - 0.25, 1) if std["maxW"] > 30 else 0},
-            {"pair": "7-8", "voltage": round(voltage + random.random() * 0.5 - 0.25, 1) if std["maxW"] > 30 else 0},
-        ],
-        "pse": {
-            "manufacturer": random.choice(["Cisco", "Juniper", "Ubiquiti", "Aruba", "TP-Link"]),
-            "model": "Managed PoE Switch",
-        },
-    }
-
-
 def parse_ping_output(output):
-    """Parse standard ping output for packet loss and latency stats."""
     result = {"packetLoss": 0, "avgLatency": 0, "minLatency": 0, "maxLatency": 0, "jitter": 0, "samples": []}
     for line in output.split("\n"):
         if "packet loss" in line:
@@ -282,16 +285,20 @@ def format_uptime(seconds):
 # ─── WebSocket Server ────────────────────────────────────────────────────────
 
 HANDLERS = {
-    "device.info": handle_device_info,
-    "cable.test": handle_cable_test,
+    "device.info":  handle_device_info,
+    "cable.test":   handle_cable_test,
     "network.test": handle_network_test,
-    "fiber.test": handle_fiber_test,
-    "poe.test": handle_poe_test,
+    "fiber.test":   handle_fiber_test,
+    "poe.test":     handle_poe_test,
+    "self.test":    handle_self_test,
 }
+
 
 async def handle_client(websocket):
     addr = websocket.remote_address
-    print(f"[+] Client connected: {addr}")
+    connected_clients.add(websocket)
+    logger.info(f"[+] Client connected: {addr} (total: {len(connected_clients)})")
+
     try:
         async for message in websocket:
             try:
@@ -305,28 +312,72 @@ async def handle_client(websocket):
                     result = await handler(params)
                     await websocket.send(json.dumps({"id": msg_id, "result": result}))
                 else:
-                    await websocket.send(json.dumps({"id": msg_id, "error": f"Unknown method: {method}"}))
+                    await websocket.send(json.dumps({
+                        "id": msg_id,
+                        "error": f"Unknown method: {method}",
+                        "available": list(HANDLERS.keys()),
+                    }))
             except Exception as e:
-                await websocket.send(json.dumps({"id": msg.get("id"), "error": str(e)}))
+                logger.error(f"Handler error: {e}", exc_info=True)
+                await websocket.send(json.dumps({
+                    "id": msg.get("id") if isinstance(msg, dict) else None,
+                    "error": str(e),
+                }))
     except websockets.exceptions.ConnectionClosed:
         pass
-    print(f"[-] Client disconnected: {addr}")
+    finally:
+        connected_clients.discard(websocket)
+        logger.info(f"[-] Client disconnected: {addr} (total: {len(connected_clients)})")
 
 
 async def main():
-    if not HAS_WEBSOCKETS:
-        print("Cannot start: websockets package not installed")
-        return
+    global hal, cable_tester, poe_detector
 
-    mode = "SIMULATION" if SIMULATION_MODE else "HARDWARE"
-    print(f"╔══════════════════════════════════════════╗")
-    print(f"║   CableScope Pi Bridge v1.0.0            ║")
-    print(f"║   Mode: {mode:<33}║")
-    print(f"║   Port: {PORT:<33}║")
-    print(f"╚══════════════════════════════════════════╝")
+    parser = argparse.ArgumentParser(description="CableScope Pi Bridge Server")
+    parser.add_argument("--port", type=int, default=8765, help="WebSocket port")
+    parser.add_argument("--simulate", action="store_true", help="Force simulation mode")
+    args = parser.parse_args()
 
-    async with websockets.serve(handle_client, "0.0.0.0", PORT):
-        await asyncio.Future()  # run forever
+    # Initialize hardware
+    hal = HAL()
+    if args.simulate:
+        hal.mode = HardwareMode.SIMULATION
+        logger.info("Simulation mode forced via --simulate flag")
+
+    cable_tester = CableTester(hal)
+    poe_detector = PoEDetector(hal)
+
+    mode = "SIMULATION" if hal.mode == HardwareMode.SIMULATION else "HARDWARE"
+    print()
+    print("╔══════════════════════════════════════════════════╗")
+    print(f"║   CableScope Pi Bridge v{VERSION:<24}║")
+    print(f"║   Mode: {mode:<41}║")
+    print(f"║   Port: {args.port:<41}║")
+    print(f"║   Host: 0.0.0.0:{args.port:<34}║")
+    print("╠══════════════════════════════════════════════════╣")
+    print("║   Subsystems:                                    ║")
+    print(f"║     Cable Tester .... {'✓ ready':<28}║")
+    print(f"║     PoE Detector .... {'✓ ready':<28}║")
+    print(f"║     Network Tests ... {'✓ ready':<28}║")
+    print(f"║     Fiber (calc) .... {'✓ ready':<28}║")
+    print("╚══════════════════════════════════════════════════╝")
+    print()
+
+    # Graceful shutdown
+    loop = asyncio.get_event_loop()
+    stop = loop.create_future()
+
+    def shutdown():
+        logger.info("Shutting down...")
+        hal.cleanup()
+        stop.set_result(None)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, shutdown)
+
+    async with websockets.serve(handle_client, "0.0.0.0", args.port):
+        logger.info(f"Listening on ws://0.0.0.0:{args.port}")
+        await stop
 
 
 if __name__ == "__main__":
